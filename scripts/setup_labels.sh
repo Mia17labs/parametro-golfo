@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Crea las etiquetas de la cola de experimentos en el repositorio.
-# Requiere `gh` autenticado con permisos de escritura.
-#   bash scripts/setup_labels.sh
+# Crea o actualiza las etiquetas de la cola de experimentos en el repositorio.
+# Requiere `gh` autenticado con permisos de escritura en ese repositorio.
+#   bash scripts/setup_labels.sh [usuario/parametro-golfo]
+# Sin argumento usa RUNNER_REPO o, si no, cervanteslabs/parametro-golfo.
+set -euo pipefail
 
-REPO="cervanteslabs/parametro-golfo"
+REPO="${1:-${RUNNER_REPO:-cervanteslabs/parametro-golfo}}"
 
-gh label create "experimento:pendiente"  --repo "$REPO" --color "0075ca" --description "Experimento en cola, listo para ejecutarse" 2>/dev/null || \
-  gh label edit  "experimento:pendiente"  --repo "$REPO" --color "0075ca" --description "Experimento en cola, listo para ejecutarse"
+upsert_label() {
+  local name="$1" color="$2" description="$3"
+  if ! gh label create "$name" --repo "$REPO" --color "$color" --description "$description" 2>/dev/null; then
+    gh label edit "$name" --repo "$REPO" --color "$color" --description "$description"
+  fi
+}
 
-gh label create "experimento:ejecutando" --repo "$REPO" --color "e4e669" --description "Runner activo sobre este experimento" 2>/dev/null || \
-  gh label edit  "experimento:ejecutando" --repo "$REPO" --color "e4e669" --description "Runner activo sobre este experimento"
+upsert_label "experimento:pendiente"  "0075ca" "Experimento en cola, listo para ejecutarse"
+upsert_label "experimento:ejecutando" "e4e669" "Runner activo sobre este experimento"
+upsert_label "experimento:completado" "0e8a16" "Experimento terminado correctamente"
+upsert_label "experimento:fallido"    "d93f0b" "Experimento terminado con error"
 
-gh label create "experimento:completado" --repo "$REPO" --color "0e8a16" --description "Experimento terminado correctamente" 2>/dev/null || \
-  gh label edit  "experimento:completado" --repo "$REPO" --color "0e8a16" --description "Experimento terminado correctamente"
-
-gh label create "experimento:fallido"    --repo "$REPO" --color "d93f0b" --description "Experimento terminado con error" 2>/dev/null || \
-  gh label edit  "experimento:fallido"    --repo "$REPO" --color "d93f0b" --description "Experimento terminado con error"
-
-echo "Etiquetas creadas."
+echo "Etiquetas listas en $REPO."
