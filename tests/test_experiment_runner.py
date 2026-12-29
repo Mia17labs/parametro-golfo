@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -355,6 +356,74 @@ class GithubCli(unittest.TestCase):
                 er.estado_issue("org/repo", 7)
 
 
+class ResolverTorchrun(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.bin = self.tmp / "venv" / "bin"
+        self.bin.mkdir(parents=True)
+        self.python = self.bin / "python"
+        self.python.write_text("", encoding="utf-8")
+
+    def _crear_torchrun(self, modo=0o755):
+        ruta = self.bin / "torchrun"
+        ruta.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ruta.chmod(modo)
+        return ruta
+
+    def test_encuentra_torchrun_junto_al_interprete_aunque_no_este_en_el_path(self):
+        torchrun = self._crear_torchrun()
+        with (
+            patch.object(er.sys, "executable", str(self.python)),
+            patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+        ):
+            self.assertEqual(er.resolver_torchrun(), str(torchrun))
+
+    def test_prefiere_el_vecino_al_torchrun_del_path(self):
+        torchrun = self._crear_torchrun()
+        otro_bin = self.tmp / "otro" / "bin"
+        otro_bin.mkdir(parents=True)
+        otro = otro_bin / "torchrun"
+        otro.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        otro.chmod(0o755)
+        with (
+            patch.object(er.sys, "executable", str(self.python)),
+            patch.dict(os.environ, {"PATH": str(otro_bin)}),
+        ):
+            self.assertEqual(er.resolver_torchrun(), str(torchrun))
+
+    def test_sin_vecino_devuelve_torchrun_para_buscarlo_en_el_path(self):
+        with patch.object(er.sys, "executable", str(self.python)):
+            self.assertEqual(er.resolver_torchrun(), "torchrun")
+
+    def test_ignora_vecino_sin_permiso_de_ejecucion(self):
+        self._crear_torchrun(0o644)
+        with patch.object(er.sys, "executable", str(self.python)):
+            self.assertEqual(er.resolver_torchrun(), "torchrun")
+
+    def test_ignora_vecino_que_es_un_directorio(self):
+        (self.bin / "torchrun").mkdir()
+        with patch.object(er.sys, "executable", str(self.python)):
+            self.assertEqual(er.resolver_torchrun(), "torchrun")
+
+    def test_interprete_vacio_devuelve_torchrun(self):
+        with patch.object(er.sys, "executable", ""):
+            self.assertEqual(er.resolver_torchrun(), "torchrun")
+
+    def test_no_resuelve_symlink_del_interprete(self):
+        # En un venv real sys.executable suele ser un symlink; hay que buscar junto al symlink.
+        real = self.tmp / "base" / "python3"
+        real.parent.mkdir(parents=True)
+        real.write_text("", encoding="utf-8")
+        real.chmod(0o755)
+        self.python.unlink()
+        self.python.symlink_to(real)
+        torchrun = self._crear_torchrun()
+        with patch.object(er.sys, "executable", str(self.python)):
+            self.assertEqual(er.resolver_torchrun(), str(torchrun))
+
+
 class Entrenamiento(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -365,6 +434,7 @@ class Entrenamiento(unittest.TestCase):
         datos = {**BASE, "pasos": 40, "microbatch": 8, "salida": "resultados/mi-run"}
         params = er.validar_parametros(body_desde(datos))
         comando_esperado = er.construir_comando(params, nproc_per_node=2, root=self.root)
+        comando_esperado[0] = er.resolver_torchrun()
         resumen = {
             "parametros": 1234567, "tokens": 5000000, "flops_6nd": 3.7e16,
             "segundos": 2270.4, "vram_max_gb": 11.124,
@@ -401,7 +471,7 @@ class Entrenamiento(unittest.TestCase):
         contenido = log.read_text(encoding="utf-8")
         self.assertIn("# issue #17 · Prueba runner", contenido)
         self.assertIn("# run " + "a" * 32, contenido)
-        self.assertIn("$ torchrun --nproc_per_node=2 baseline/train.py", contenido)
+        self.assertIn("$ " + shlex.join(comando_esperado) + "\n", contenido)
         self.assertIn("entrenando...", contenido)
 
     def test_run_experiment_sin_resumen_json(self):
@@ -436,9 +506,42 @@ class Entrenamiento(unittest.TestCase):
 
     def test_run_experiment_torchrun_ausente(self):
         with patch.object(er.subprocess, "run", side_effect=FileNotFoundError):
-            with self.assertRaisesRegex(er.RunnerError, "torchrun"):
+            with self.assertRaisesRegex(
+                er.RunnerError, "torchrun.*ni junto al intérprete actual ni en el PATH",
+            ):
                 er.run_experiment(issue(), root=self.root, run_id="d" * 32)
         self.assertTrue((self.root / "resultados/runner/issue-7-dddddddd.log").is_file())
+
+    def test_run_experiment_usa_torchrun_del_venv_aunque_no_este_en_el_path(self):
+        # Caso cron: .venv/bin/python sin activar el entorno y con un PATH mínimo.
+        bin_venv = self.root / "venv" / "bin"
+        bin_venv.mkdir(parents=True)
+        python = bin_venv / "python"
+        python.write_text("", encoding="utf-8")
+        torchrun = bin_venv / "torchrun"
+        torchrun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        torchrun.chmod(0o755)
+        datos = {**BASE, "pasos": 5}
+        params = er.validar_parametros(body_desde(datos))
+        comando_esperado = er.construir_comando(params, nproc_per_node=1, root=self.root)
+        comando_esperado[0] = str(torchrun)
+
+        def falso_run(comando, **kwargs):
+            return subprocess.CompletedProcess(comando, 0)
+
+        with (
+            patch.object(er.sys, "executable", str(python)),
+            patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+            patch.object(er.subprocess, "run", side_effect=falso_run) as run,
+        ):
+            er.run_experiment(
+                issue(number=9, body=body_desde(datos)), root=self.root, run_id="f" * 32,
+            )
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], comando_esperado)
+        self.assertEqual(run.call_args.args[0][0], str(torchrun))
+        contenido = (self.root / "resultados/runner/issue-9-ffffffff.log").read_text(encoding="utf-8")
+        self.assertIn("$ " + shlex.join(comando_esperado) + "\n", contenido)
 
     def test_run_experiment_error_de_sistema(self):
         with patch.object(er.subprocess, "run", side_effect=OSError("permiso denegado")):

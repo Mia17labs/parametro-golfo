@@ -36,8 +36,10 @@ Seguridad y concurrencia:
   latido supere ``--lease-minutos``.
 
 Requisitos: ``gh`` autenticado con permiso para comentar y editar issues y etiquetas del repo,
-``PyYAML`` (``python -m pip install pyyaml``) y ``torchrun`` en el PATH para entrenar de verdad.
-Cada voluntario lo ejecuta desde su propio clon con la GPU. El repo de la cola por defecto es
+``PyYAML`` (``python -m pip install pyyaml``) y ``torchrun`` para entrenar de verdad. El runner
+busca ``torchrun`` primero junto al intérprete que lo ejecuta (``.venv/bin/torchrun``) y, si no
+está ahí, en el PATH; así el ejemplo de cron funciona con ``.venv/bin/python`` sin activar el
+entorno virtual. Cada voluntario lo ejecuta desde su propio clon con la GPU. El repo de la cola por defecto es
 el upstream; quien no tenga permisos de escritura allí puede usar su fork con
 ``--repo usuario/parametro-golfo`` (las issues de su fork actúan como cola).
 
@@ -64,6 +66,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -374,6 +377,20 @@ def construir_comando(params: dict[str, Any], nproc_per_node: int = 1, root: Pat
     return comando
 
 
+def resolver_torchrun() -> str:
+    """Devuelve el ``torchrun`` del entorno del intérprete actual o, si no, el del PATH.
+
+    Ejecutar ``.venv/bin/python`` (por ejemplo desde cron) no añade ``.venv/bin`` al PATH, así
+    que se busca primero junto a ``sys.executable``. No se resuelven enlaces simbólicos: el
+    Python de un virtualenv suele ser un symlink y resolverlo perdería el directorio del venv.
+    """
+    if sys.executable:
+        vecino = shutil.which("torchrun", path=str(Path(os.path.abspath(sys.executable)).parent))
+        if vecino:
+            return vecino
+    return "torchrun"
+
+
 # ---------------------------------------------------------------------------
 # Entrenamiento
 # ---------------------------------------------------------------------------
@@ -440,6 +457,7 @@ def run_experiment(
     parametros = validar_parametros(issue.get("body") or "")
     destino = ruta_salida(parametros, root)
     comando = construir_comando(parametros, nproc_per_node=nproc_per_node, root=root)
+    comando[0] = resolver_torchrun()
     salida_relativa = destino.relative_to(root).as_posix()
     log = root / "resultados" / "runner" / f"issue-{issue['number']}-{run_id[:8]}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -457,7 +475,8 @@ def run_experiment(
             )
         except FileNotFoundError as exc:
             raise RunnerError(
-                "No se encontró `torchrun` en el PATH; activa el entorno virtual o instala PyTorch."
+                "No se encontró `torchrun` ni junto al intérprete actual ni en el PATH; "
+                "instala PyTorch en el entorno o activa el virtualenv."
             ) from exc
         except OSError as exc:
             raise RunnerError(f"No se pudo lanzar `torchrun`: {exc}") from exc
